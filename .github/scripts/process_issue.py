@@ -3,6 +3,8 @@
 Usage:
   process_issue.py <issue.json>   issue as returned by the GitHub issues API
   process_issue.py fail <number>  post the generic registry-error comment (once per issue)
+  process_issue.py publish-failed <number> <run url>
+                                  tell the maintainers the store index was not deployed
 
 Needs GH_TOKEN, GITHUB_TOKEN and GITHUB_REPOSITORY. Issue text is only ever data: it goes to the
 CLI through a JSON file and to `gh` through body files, never through a shell.
@@ -39,6 +41,7 @@ PENDING_MARKER = "<!-- duygor-pending:%s:%s -->"
 RESULT_MARKER = "<!-- duygor-result:%s -->"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ERROR_MESSAGE = os.path.join(HERE, "..", "messages", "registry-error.md")
+CONFIG = os.path.join(HERE, "..", "..", "config.json")
 
 
 def gh(*args, check=True):
@@ -106,6 +109,53 @@ def action_for(issue):
 
 def live_issue(number):
     return json.loads(gh("api", "repos/%s/issues/%s" % (repo(), number)).stdout)
+
+
+def maintainer_logins(config=CONFIG):
+    """The logins of the config.json maintainers (it keeps their ids), to notify them; [] when unknown.
+
+    A login that cannot be looked up is left out: a notice never stops the registry.
+    """
+    try:
+        with open(config, encoding="utf-8") as f:
+            ids = json.load(f).get("maintainers") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    logins = []
+    for user_id in ids:
+        if isinstance(user_id, int) and not isinstance(user_id, bool):
+            result = gh("api", "user/%d" % user_id, "--jq", ".login", check=False)
+            login = result.stdout.strip()
+            if result.returncode == 0 and login and login not in logins:
+                logins.append(login)
+    return logins
+
+
+def cc_line(logins, tr, en):
+    """A last line that mentions the maintainers, so GitHub notifies them (mail, the GitHub app)."""
+    if not logins:
+        return ""
+    return "\n\ncc %s: %s / %s" % (" ".join("@" + login for login in logins), tr, en)
+
+
+def assign(number, logins):
+    """Assigns the issue to the maintainers (GitHub notifies an assignee); a failure is only logged."""
+    if logins:
+        result = gh("issue", "edit", str(number), "--repo", repo(), "--add-assignee", ",".join(logins), check=False)
+        if result.returncode != 0:
+            sys.stderr.write("could not assign issue %s: %s\n" % (number, result.stderr.strip()))
+
+
+def post_publish_failure(number, run_url):
+    """Tells the maintainers on the issue that the record is in but the store index was not deployed."""
+    logins = maintainer_logins()
+    text = (
+        "Kayıt işlendi ama mağaza listesi (GitHub Pages) yayımlanamadı; eklenti listede görünmüyor. "
+        "Pages iş akışını yeniden çalıştırın: %s\n\n"
+        "The record is in, but the store index (GitHub Pages) was not deployed, so the add-on is not listed. "
+        "Run the Pages workflow again: %s" % (run_url, run_url)
+    )
+    comment_from_file(number, text + cc_line(logins, "yayın başarısız", "publishing failed"))
 
 
 def comment_from_file(number, text):
@@ -198,11 +248,19 @@ def handle(issue, command):
     comment = comment_of(result)
     push_registry()
     number = issue["number"]
+    logins = maintainer_logins()
     if command == "register" and result.get("pending") is True:
         # The label goes first: it keeps the sweep from resubmitting the issue, so the comment cannot repeat.
         gh("issue", "edit", str(number), "--repo", repo(), "--add-label", PENDING_LABEL)
-        comment_once(number, PENDING_MARKER % (result.get("addon_id"), result.get("version")), comment)
+        # The maintainers hear of it (user 2026-11-27: a submission waited two weeks unseen).
+        assign(number, logins)
+        comment_once(number, PENDING_MARKER % (result.get("addon_id"), result.get("version")),
+                     comment + cc_line(logins, "onayınızı bekliyor", "awaits your approval"))
         return
+    if command == "register":
+        comment += cc_line(logins, "yayına girdi", "published")
+    else:
+        comment += cc_line(logins, "kaldırıldı", "removed")
     finish(number, comment, open_human_labels(issue) or set())
     finish_related(result)
 
@@ -226,6 +284,9 @@ def process(issue):
 def main(argv):
     if len(argv) == 3 and argv[1] == "fail":
         post_failure(int(argv[2]))
+        return 0
+    if len(argv) == 4 and argv[1] == "publish-failed":
+        post_publish_failure(int(argv[2]), argv[3])
         return 0
     ensure_labels()
     with open(argv[1], encoding="utf-8") as f:

@@ -326,6 +326,9 @@ class Hub:
         monkeypatch.setattr(process_issue, "comment_from_file", self.comment)
         monkeypatch.setattr(process_issue, "push_registry", lambda: self.log.append(("push",)))
         monkeypatch.setattr(process_issue, "reset_tree", lambda: self.log.append(("reset",)))
+        # The maintainers' logins the notices mention and assign (none unless a test sets them).
+        self.maintainers = []
+        monkeypatch.setattr(process_issue, "maintainer_logins", lambda config=None: list(self.maintainers))
 
     def open(self, number, body, *labels, author=ALICE, login="alice"):
         self.issues[number] = {"number": number, "state": "open", "user": {"id": author, "login": login, "type": "User"}, "body": body, "labels": []}
@@ -362,7 +365,9 @@ class Hub:
             return done
         if args[0] == "issue":
             number = int(args[2])
-            if args[1] == "edit":
+            if args[1] == "edit" and "--add-assignee" in args:
+                self.log.append(("assign", number, args[-1]))
+            elif args[1] == "edit":
                 self.label(number, args[-1], 0, "Bot")
                 self.log.append(("label", number, args[-1]))
             elif args[1] == "close":
@@ -409,6 +414,24 @@ def test_script_labels_pending_before_commenting_once_per_version(env, hub):
     hub.issues[5]["labels"] = [{"name": "eklenti-gonder"}]
     assert process_issue.process(hub.issues[5]) == 0
     assert len(hub.comments[5]) == 1 and "onay-bekliyor" in hub.names(5)
+
+
+def test_script_tells_the_maintainers_of_a_pending_submission(env, hub):
+    hub.maintainers = ["erray007"]
+    hub.open(5, submit_body(env.url), "eklenti-gonder")
+    assert process_issue.process(hub.issues[5]) == 0
+    # Assigned and mentioned: GitHub notifies an assignee and a mention (mail, the GitHub app).
+    assert ("assign", 5, "erray007") in hub.log
+    assert hub.log.index(("label", 5, "onay-bekliyor")) < hub.log.index(("assign", 5, "erray007")) < hub.log.index(("comment", 5))
+    assert hub.comments[5][0].endswith("cc @erray007: onayınızı bekliyor / awaits your approval")
+
+
+def test_script_tells_the_maintainers_of_a_publication(env, hub):
+    hub.maintainers = ["erray007"]
+    hub.open(5, submit_body(env.url), "eklenti-gonder", author=MAINTAINER, login="maintainer")
+    assert process_issue.process(hub.issues[5]) == 0
+    assert hub.issues[5]["state"] == "closed"
+    assert hub.comments[5][-1].endswith("cc @erray007: yayına girdi / published")
 
 
 def test_script_approval_closes_every_issue_of_the_author(env, hub):
