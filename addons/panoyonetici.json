@@ -24,14 +24,10 @@
   "id": "panoyonetici",
   "owner_id": 355664852,
   "owner_login": "busra-baykal",
-  "pending_issues": [
-    6
-  ],
   "registered_at": "2026-11-12T11:52:31Z",
   "rejected_versions": [],
   "removed": false,
   "repo": "busra-baykal/gelismis-pano",
   "reported_asset_change": null,
-  "reported_owner_mismatch": null,
-  "status": "pending"
+  "reported_owner_mismatch": null
 }
