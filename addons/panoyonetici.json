@@ -1,8 +1,8 @@
 {
   "checked_asset": null,
   "current": {
-    "asset_id": 739238034,
-    "asset_updated_at": "2026-11-12T11:32:56Z",
+    "asset_id": 804399338,
+    "asset_updated_at": "2026-11-28T11:58:26Z",
     "author": "DuyGör kullanıcısı",
     "changelog": "",
     "descriptions": {
@@ -13,12 +13,12 @@
     "names": {
       "tr": "Gelişmiş Pano"
     },
-    "published": "2026-11-12T11:37:23Z",
-    "sha256": "82a985616185ffb74fec40763968bf24efb2b23908c11f898c497ab1a55135f7",
-    "size": 13031,
+    "published": "2026-11-28T12:00:11Z",
+    "sha256": "79b13dbff84a2486d6d895ca71792f53465352d03f48d8d2cf6890b9be7fa954",
+    "size": 19883,
     "source_language": "tr",
-    "url": "https://github.com/busra-baykal/gelismis-pano/releases/download/v4.8/gelismispano_4.8.dgp",
-    "version": "4.8"
+    "url": "https://github.com/busra-baykal/gelismis-pano/releases/download/v5.8/gelismispano_5_8.dgp",
+    "version": "5.8"
   },
   "hidden_reason": null,
   "id": "panoyonetici",
