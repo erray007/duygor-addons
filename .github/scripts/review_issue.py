@@ -17,6 +17,7 @@ import json
 import os
 import sys
 
+import ghcli
 import process_issue
 
 DENIED_MARKER = "<!-- duygor-review-denied -->"
@@ -82,6 +83,7 @@ def review(issue, command, sender_id=None, sender_type=None):
         return 0
     except Exception as e:
         sys.stderr.write("issue %s: review failed: %s\n" % (number, e))
+        ghcli.note(e)
         process_issue.reset_tree()
         process_issue.post_failure(number)
         return 1
@@ -96,10 +98,15 @@ def main():
     if command is None or not _is_id(number) or not _is_id(sender.get("id")):
         sys.stderr.write("not a decision label event\n")
         return 0
-    process_issue.ensure_labels()
-    # The live issue, so a label removed or an issue closed since the event is not acted on.
-    issue = json.loads(process_issue.gh("api", "repos/%s/issues/%s" % (process_issue.repo(), number)).stdout)
-    return review(issue, command, sender["id"], sender.get("type"))
+    try:
+        process_issue.ensure_labels()
+        # The live issue, so a label removed or an issue closed since the event is not acted on.
+        issue = json.loads(process_issue.gh("api", "repos/%s/issues/%s" % (process_issue.repo(), number)).stdout)
+    except Exception as e:
+        sys.stderr.write("issue %s: could not read it: %s\n" % (number, e))
+        ghcli.note(e)
+        return ghcli.exit_code(1)
+    return ghcli.exit_code(review(issue, command, sender["id"], sender.get("type")))
 
 
 if __name__ == "__main__":

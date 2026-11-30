@@ -7,6 +7,8 @@ import http.client
 import json
 import os
 import re
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +23,13 @@ MAX_API_BYTES = 8 * 1024 * 1024
 # The releases list is read page by page; past this many pages the oldest releases are not counted.
 RELEASES_PER_PAGE = 100
 MAX_RELEASE_PAGES = 20
+# Waits before the retries of a transient failure. After one call gave up, later calls of the same
+# client try once only, so an outage costs at most one round of waits and the job timeout stays far.
+RETRY_DELAYS = (2, 5, 10)
+# A longer wait GitHub asks for (Retry-After, rate limit reset) is not waited out: the call gives up.
+MAX_RETRY_WAIT = 30
+# Methods whose repetition has no visible effect; others are retried only when GitHub never got them.
+_IDEMPOTENT = frozenset(("GET", "HEAD", "PUT", "PATCH", "DELETE"))
 DEFAULT_REPO = "erray007/duygor-addons"
 USER_AGENT = "duygor-registry"
 
@@ -36,9 +45,20 @@ _SHAPE_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError)
 
 
 class GitHubError(Exception):
-    def __init__(self, status, message):
+    """status 0 is a failure without an HTTP answer.
+
+    transient: GitHub's own momentary trouble (5xx, 429, a rate-limited 403, a failed connection or read),
+    worth retrying; anything else is an answer that a retry would not change. unsent: the request
+    certainly never reached GitHub (refused connection, unknown host). retry_after: seconds GitHub asked
+    to wait, when it said so.
+    """
+
+    def __init__(self, status, message, transient=False, unsent=False, retry_after=None):
         super().__init__("GitHub %s: %s" % (status, message))
         self.status = status
+        self.transient = transient
+        self.unsent = unsent
+        self.retry_after = retry_after
 
 
 class DownloadTooLarge(GitHubError):
@@ -132,6 +152,47 @@ def _shape_error(what):
     return GitHubError(0, "unexpected API answer for " + what)
 
 
+def is_transient_status(status, headers=None, text=""):
+    """5xx, 429 and a rate-limited 403 are GitHub's own momentary trouble; every other status is a real answer."""
+    if status == 429 or 500 <= status <= 599:
+        return True
+    if status != 403:
+        return False
+    headers = headers or {}
+    return headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0" or "rate limit" in text.lower()
+
+
+def _retry_after(headers):
+    """Seconds GitHub asked to wait (Retry-After, or the reset of an exhausted rate limit); None when it did not say."""
+    headers = headers or {}
+    value = str(headers.get("Retry-After") or "")
+    if value.isdigit():
+        return int(value)
+    reset = str(headers.get("X-RateLimit-Reset") or "")
+    if headers.get("X-RateLimit-Remaining") == "0" and reset.isdigit():
+        return max(int(reset) - int(time.time()), 0)
+    return None
+
+
+def _http_error(e):
+    # Only a 403 needs its body: a secondary rate limit says so there and nowhere else.
+    text = ""
+    if e.code == 403:
+        try:
+            text = e.read(4096).decode("utf-8", "replace")
+        except _NETWORK_ERRORS:
+            pass
+    transient = is_transient_status(e.code, e.headers, "%s %s" % (e.reason, text))
+    return GitHubError(e.code, e.reason, transient, False, _retry_after(e.headers) if transient else None)
+
+
+def _network_error(e):
+    """A failed connection or read is transient; a malformed URL (ValueError) is not."""
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    unsent = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+    return GitHubError(0, "%s: %s" % (type(e).__name__, e), not isinstance(e, ValueError), unsent)
+
+
 def _count(value):
     """A download count; anything but a non-negative integer counts as 0, so it never fails a release."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
@@ -167,6 +228,29 @@ class GitHub:
         self.token = token if token is not None else os.environ.get("GITHUB_TOKEN", "")
         self.repo = check_repo(repo or os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO)
         self._opener = urllib.request.build_opener(_HttpsRedirect())
+        # Set once a call gave up on a transient failure: later calls then try only once.
+        self.gave_up = False
+
+    def _attempt(self, method, call):
+        """call(), retried with RETRY_DELAYS while it fails transiently and repeating it is safe.
+
+        GET-like methods are always safe to repeat. Any other method (POST: an issue, a comment) is repeated
+        only when GitHub certainly did not act on it: the connection never opened, or GitHub refused it for
+        a rate limit. A 5xx or a failed read after sending may have been carried out, so it is not repeated.
+        """
+        delays = () if self.gave_up else RETRY_DELAYS
+        for delay in (*delays, None):
+            try:
+                return call()
+            except GitHubError as e:
+                if not e.transient:
+                    raise
+                safe = method in _IDEMPOTENT or e.unsent or e.status in (403, 429)
+                wait = None if delay is None or not safe else max(delay, e.retry_after or 0)
+                if wait is None or wait > MAX_RETRY_WAIT:
+                    self.gave_up = True
+                    raise
+            time.sleep(wait)
 
     def headers(self):
         h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION, "User-Agent": USER_AGENT}
@@ -178,13 +262,20 @@ class GitHub:
         try:
             return self._opener.open(request, timeout=TIMEOUT)
         except urllib.error.HTTPError as e:
+            error = _http_error(e)
             e.close()
-            raise GitHubError(e.code, e.reason) from None
+            raise error from None
         except _NETWORK_ERRORS as e:
-            raise GitHubError(0, "%s: %s" % (type(e).__name__, e)) from None
+            raise _network_error(e) from None
 
     def _json(self, method, path, payload=None):
-        """The decoded JSON answer (None when it is not JSON); every transport failure is a GitHubError."""
+        """The decoded JSON answer (None when it is not JSON); every transport failure is a GitHubError.
+
+        Transient failures are retried (_attempt).
+        """
+        return self._attempt(method, lambda: self._json_once(method, path, payload))
+
+    def _json_once(self, method, path, payload):
         data = None
         headers = self.headers()
         if payload is not None:
@@ -197,7 +288,7 @@ class GitHub:
             except DownloadTooLarge:
                 raise GitHubError(0, "API answer too large: " + path) from None
             except _NETWORK_ERRORS as e:
-                raise GitHubError(0, "%s: %s" % (type(e).__name__, e)) from None
+                raise _network_error(e) from None
         try:
             return json.loads(raw)
         except (ValueError, RecursionError):
@@ -258,6 +349,9 @@ class GitHub:
         """Public asset download (no token, like the app); follows https redirects, stops past max_bytes."""
         if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme.lower() != "https":
             raise GitHubError(0, "refusing a non-https download: %r" % (url,))
+        return self._attempt("GET", lambda: self._download_once(url, max_bytes))
+
+    def _download_once(self, url, max_bytes):
         request = urllib.request.Request(url, headers={"Accept": "application/octet-stream", "User-Agent": USER_AGENT})
         with self._open(request) as response:
             length = response.headers.get("Content-Length")
@@ -268,7 +362,7 @@ class GitHub:
             except DownloadTooLarge:
                 raise DownloadTooLarge(url) from None
             except _NETWORK_ERRORS as e:
-                raise GitHubError(0, "%s: %s" % (type(e).__name__, e)) from None
+                raise _network_error(e) from None
 
     def comment(self, issue, body):
         self._api("POST", "/repos/%s/issues/%d/comments" % (self.repo, int(issue)), {"body": body})

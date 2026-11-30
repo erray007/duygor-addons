@@ -11,6 +11,7 @@ addition that still stands) and checks it like the review workflow does. Exit 1 
 import json
 import sys
 
+import ghcli
 import process_issue
 import review_issue
 
@@ -41,6 +42,7 @@ def handle(issue):
             issue = process_issue.live_issue(number)
         except Exception as e:
             sys.stderr.write("issue %s: could not read it: %s\n" % (number, e))
+            ghcli.note(e)
             return 1
         command = command or process_issue.decision_for(issue)
         if command is None or command not in process_issue.decisions_on(issue):
@@ -51,15 +53,21 @@ def handle(issue):
 
 
 def main():
-    process_issue.ensure_labels()
-    found = {}
-    for label in process_issue.COMMANDS:
-        for issue in open_issues(label):
-            found[issue["number"]] = issue
+    """0, 1, or (only transient GitHub failures) what ghcli.exit_code decides."""
+    try:
+        process_issue.ensure_labels()
+        found = {}
+        for label in process_issue.COMMANDS:
+            for issue in open_issues(label):
+                found[issue["number"]] = issue
+    except Exception as e:
+        sys.stderr.write("could not prepare the sweep: %s\n" % e)
+        ghcli.note(e)
+        return ghcli.exit_code(1)
     failed = 0
     for number in sorted(found):
         failed += handle(found[number])
-    return 1 if failed else 0
+    return ghcli.exit_code(failed)
 
 
 if __name__ == "__main__":

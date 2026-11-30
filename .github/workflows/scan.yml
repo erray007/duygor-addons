@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
   issues: write
+  # After a transient GitHub give-up, ghcli looks at the previous scheduled runs and their annotations.
+  actions: read
+  checks: read
 
 concurrency:
   group: registry
@@ -32,16 +35,17 @@ jobs:
       - name: Scan the registered add-ons
         id: scan
         run: python -m duygor_registry.cli scan > "$RUNNER_TEMP/scan.json"
-      # Issues are opened BEFORE the dedupe state is committed: if opening fails, the job stops,
-      # the state is not pushed and the next scan raises the same issues again.
+      # Issues are opened BEFORE the dedupe state is committed: if opening fails, the state is not
+      # pushed and the next scan raises the same issues again.
       - name: Open the issues the scan asked for
         id: issues
         run: python .github/scripts/open_issues.py "$RUNNER_TEMP/scan.json"
       # The index (and with it the kill switch) still deploys after a failed scan or issue step,
       # but from main's records only: the scan's state is dropped so no unopened issue is lost.
-      # The job still ends red.
+      # The job still ends red, except for a transient GitHub give-up of a scheduled run that is not
+      # the third bad scheduled run in a row (ghcli.py): that step ends green with a warning.
       - name: Drop the scan state after a failure
-        if: ${{ !cancelled() && (steps.scan.outcome == 'failure' || steps.issues.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.scan.outcome == 'failure' || steps.issues.outcome == 'failure' || steps.issues.outputs.incomplete == 'true') }}
         run: |
           git reset --hard HEAD
           git clean -fd addons site
@@ -70,7 +74,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -79,5 +83,13 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
+      # One retry of a failed deploy (usually a transient Pages error); only the retry can fail the job.
       - id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Wait before retrying the deploy
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        run: sleep 30
+      - id: deployment_retry
+        if: ${{ steps.deployment.outcome == 'failure' }}
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

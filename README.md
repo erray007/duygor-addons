@@ -137,6 +137,35 @@ app sees the change on its next store refresh.
   large` can then only come from a broken build (even the empty index too big); the previous index
   stays live.
 
+## Transient GitHub failures
+
+Transient means GitHub's own momentary trouble: HTTP 5xx, 429, a rate-limited 403 (rate limit
+headers or message), a failed connection, read or timeout. Everything else is permanent: other
+4xx answers, invalid packages, ownership problems, a corrupt record, an index build failure
+(`IndexTooLarge`), any unexpected exception.
+
+- Transient failures are retried in place after 2, 5 and 10 seconds: in `duygor_registry.github`
+  for API calls and downloads, in `.github/scripts/ghcli.py` for every `gh` call of the workflow
+  scripts. After one call gave up, later calls of the same client or script try once only, so an
+  outage costs one round of waits (17 s) plus the attempts, far from the 30-minute job timeout.
+  A `gh` call is stopped after 300 s and counts as transient.
+- Calls with a visible effect are never duplicated. The API client repeats a POST only when GitHub
+  certainly did not act on it (connection refused, unknown host, rate limit refusal). `gh issue
+  create` and `gh issue comment` are repeated only after checking that the issue (same title,
+  created since the first attempt) or the comment (same text) did not appear after all.
+- A per-record GitHub failure in `scan` and a failed download count never fail the run (the next
+  scan retries). A step of a **scheduled** Scan run whose only failures are transient give-ups ends
+  green with a `::warning` annotation titled `transient-giveup`. When the issue step gives up, the
+  scan state is still dropped (`incomplete=true`), so the next scan raises the issues again.
+- The run still turns red when: any failure is permanent; the run is not scheduled (Submit,
+  Review, a manual Scan); the two previous completed scheduled Scan runs on main were both bad
+  (failed, or green with a `transient-giveup` annotation), so the third bad run in a row notifies;
+  or those earlier runs cannot be read. There is no state file: `ghcli` reads `gh run list` and
+  the earlier runs' check-run annotations (`actions: read`, `checks: read`). Cancelled and skipped
+  runs do not count.
+- A failed Pages deploy is retried once after 30 seconds; only the retry can fail the job.
+- `git pull`/`git push` in `commit_registry.sh` keep their own single retry and stay red on failure.
+
 ## Running the tests
 
 ```

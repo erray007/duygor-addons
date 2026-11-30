@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 
+import ghcli
 from text_safety import defuse_body
 
 COMMANDS = {"eklenti-gonder": "register", "eklenti-kaldir": "remove"}
@@ -44,8 +45,9 @@ ERROR_MESSAGE = os.path.join(HERE, "..", "messages", "registry-error.md")
 CONFIG = os.path.join(HERE, "..", "..", "config.json")
 
 
-def gh(*args, check=True):
-    return subprocess.run(["gh", *args], capture_output=True, text=True, check=check)
+def gh(*args, check=True, done=None):
+    """`gh` with retries of transient failures (ghcli.run); done guards a call that is not idempotent."""
+    return ghcli.run(["gh", *args], check=check, done=done)
 
 
 def repo():
@@ -62,7 +64,7 @@ def remove_label(number, label):
     """Removes the label from the issue; one that is already gone is fine."""
     result = gh("api", "--method", "DELETE", "repos/%s/issues/%s/labels/%s" % (repo(), number, label), check=False)
     if result.returncode != 0 and "404" not in result.stderr:
-        raise RuntimeError("could not remove the label %s: %s" % (label, result.stderr.strip()))
+        raise ghcli.error(result, "could not remove the label %s: %s" % (label, result.stderr.strip()))
 
 
 def open_human_labels(issue):
@@ -158,11 +160,22 @@ def post_publish_failure(number, run_url):
     comment_from_file(number, text + cc_line(logins, "yayın başarısız", "publishing failed"))
 
 
+def _normalized(text):
+    return text.replace("\r\n", "\n").strip()
+
+
+def has_comment(number, text):
+    """Whether the issue already has a comment with exactly this text."""
+    out = gh("api", "--paginate", "repos/%s/issues/%s/comments?per_page=100" % (repo(), number), "--jq", ".[].body | tojson").stdout
+    return _normalized(text) in {_normalized(json.loads(line)) for line in out.splitlines() if line.strip()}
+
+
 def comment_from_file(number, text):
+    """Posts a comment; a transient failure is retried only when the comment did not appear after all."""
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as f:
         f.write(text)
     try:
-        gh("issue", "comment", str(number), "--repo", repo(), "--body-file", f.name)
+        gh("issue", "comment", str(number), "--repo", repo(), "--body-file", f.name, done=lambda: has_comment(number, text))
     finally:
         os.unlink(f.name)
 
@@ -276,6 +289,7 @@ def process(issue):
         return 0
     except Exception as e:
         sys.stderr.write("issue %s failed: %s\n" % (issue.get("number"), e))
+        ghcli.note(e)
         reset_tree()
         post_failure(issue["number"])
         return 1
@@ -288,9 +302,14 @@ def main(argv):
     if len(argv) == 4 and argv[1] == "publish-failed":
         post_publish_failure(int(argv[2]), argv[3])
         return 0
-    ensure_labels()
     with open(argv[1], encoding="utf-8") as f:
-        return process(json.load(f))
+        issue = json.load(f)
+    try:
+        ensure_labels()
+    except Exception as e:
+        ghcli.note(e)
+        return ghcli.exit_code(1)
+    return ghcli.exit_code(process(issue))
 
 
 if __name__ == "__main__":
