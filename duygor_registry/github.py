@@ -18,6 +18,9 @@ TIMEOUT = 30
 CHUNK = 64 * 1024
 # API answers are small JSON documents; this only bounds a misbehaving server.
 MAX_API_BYTES = 8 * 1024 * 1024
+# The releases list is read page by page; past this many pages the oldest releases are not counted.
+RELEASES_PER_PAGE = 100
+MAX_RELEASE_PAGES = 20
 DEFAULT_REPO = "erray007/duygor-addons"
 USER_AGENT = "duygor-registry"
 
@@ -50,6 +53,7 @@ class Asset:
     size: int
     updated_at: str
     url: str
+    download_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -128,9 +132,14 @@ def _shape_error(what):
     return GitHubError(0, "unexpected API answer for " + what)
 
 
+def _count(value):
+    """A download count; anything but a non-negative integer counts as 0, so it never fails a release."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 def _asset(obj):
     try:
-        return Asset(int(obj["id"]), str(obj["name"]), int(obj["size"]), str(obj.get("updated_at") or ""), str(obj.get("browser_download_url") or ""))
+        return Asset(int(obj["id"]), str(obj["name"]), int(obj["size"]), str(obj.get("updated_at") or ""), str(obj.get("browser_download_url") or ""), _count(obj.get("download_count")))
     except _SHAPE_ERRORS:
         raise _shape_error("an asset") from None
 
@@ -174,8 +183,8 @@ class GitHub:
         except _NETWORK_ERRORS as e:
             raise GitHubError(0, "%s: %s" % (type(e).__name__, e)) from None
 
-    def _api(self, method, path, payload=None):
-        """A JSON object answer; every failure, including an empty or non-object body, is a GitHubError."""
+    def _json(self, method, path, payload=None):
+        """The decoded JSON answer (None when it is not JSON); every transport failure is a GitHubError."""
         data = None
         headers = self.headers()
         if payload is not None:
@@ -190,11 +199,22 @@ class GitHub:
             except _NETWORK_ERRORS as e:
                 raise GitHubError(0, "%s: %s" % (type(e).__name__, e)) from None
         try:
-            obj = json.loads(raw)
+            return json.loads(raw)
         except (ValueError, RecursionError):
-            obj = None
+            return None
+
+    def _api(self, method, path, payload=None):
+        """A JSON object answer; every failure, including an empty or non-object body, is a GitHubError."""
+        obj = self._json(method, path, payload)
         if not isinstance(obj, dict):
             raise GitHubError(0, "API answer is not a JSON object: " + path)
+        return obj
+
+    def _api_list(self, path):
+        """A JSON array answer of a GET; every failure, including a non-array body, is a GitHubError."""
+        obj = self._json("GET", path)
+        if not isinstance(obj, list):
+            raise GitHubError(0, "API answer is not a JSON array: " + path)
         return obj
 
     def _optional(self, path):
@@ -212,6 +232,20 @@ class GitHub:
     def latest_release(self, repo):
         obj = self._optional("/repos/%s/releases/latest" % check_repo(repo))
         return None if obj is None else _release(repo, obj)
+
+    def list_releases(self, repo):
+        """Every release of the repository, newest first, drafts included when the token may see them.
+
+        Reads at most MAX_RELEASE_PAGES pages; a 404 (the repository is gone) is a GitHubError.
+        """
+        check_repo(repo)
+        found = []
+        for page in range(1, MAX_RELEASE_PAGES + 1):
+            objs = self._api_list("/repos/%s/releases?per_page=%d&page=%d" % (repo, RELEASES_PER_PAGE, page))
+            found += [_release(repo, obj) for obj in objs]
+            if len(objs) < RELEASES_PER_PAGE:
+                break
+        return found
 
     def get_repo(self, repo):
         return _repo(repo, self._api("GET", "/repos/" + check_repo(repo)))

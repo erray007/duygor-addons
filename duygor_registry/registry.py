@@ -37,6 +37,8 @@ MAX_CHANGELOG = 10000
 # Every entry fits this budget, so at least 31 add-ons always fit the index whatever their content.
 MAX_ENTRY_BYTES = 64 * 1024
 MAX_INDEX_BYTES = 2 * 1024 * 1024
+# The app reads "downloads" as a Java long.
+MAX_DOWNLOADS = 2**63 - 1
 RECORD_EXTENSION = ".json"
 # A record without "status" is published; "pending" holds an unapproved author's first submission:
 # validated and its id reserved, but never scanned, hidden or put in the index until a maintainer approves.
@@ -273,7 +275,7 @@ def _inspect(data, release, asset):
     _check_text(_changelog(release), None, "Release notları", "The release notes")
     # Measured as build_index would emit it, with the longest owner and repository names GitHub allows.
     try:
-        size = _entry_size(_entry_fields(info.id, _PLACEHOLDER_OWNER, _PLACEHOLDER_REPO, _current(info, asset, release)))
+        size = _entry_size(_entry_fields(info.id, _PLACEHOLDER_OWNER, _PLACEHOLDER_REPO, _current(info, asset, release), MAX_DOWNLOADS))
     except UnicodeEncodeError:
         raise PackageError("encoding", "Release bilgileri UTF-8'e çevrilemeyen geçersiz bir karakter içeriyor.", "The release details contain an invalid character that cannot be encoded as UTF-8.") from None
     if size > MAX_ENTRY_BYTES:
@@ -415,6 +417,20 @@ def _new_record(info, asset, release, repo, full_name):
     return {"id": info.id, "registered_at": _utc_now(), "owner_id": repo.owner_id, "owner_login": repo.owner_login, "repo": full_name, "removed": False, "hidden_reason": None, "current": _current(info, asset, release), "rejected_versions": [], "reported_asset_change": None, "reported_owner_mismatch": None, "checked_asset": None}
 
 
+def _count_downloads(gh, record):
+    """Stores the downloads of every package the repository ever released; only call once owner_id matched.
+
+    GitHub counts per asset, so each release starts from 0: the sum over all non-draft releases keeps the
+    number from resetting on an update. A failure keeps the previous count and never fails the scan.
+    """
+    try:
+        total = sum(a.download_count for release in gh.list_releases(record["repo"]) if not release.draft for a in _package_assets(release))
+    except GitHubError as e:
+        _log.warning("download count of %s not updated, keeping %s: %s", record["id"], record.get("downloads", 0), e)
+        return
+    record["downloads"] = min(total, MAX_DOWNLOADS)
+
+
 def _scan_one(gh, record):
     """Scans one record, checking the repository owner first so a name taken over by someone else never alters it."""
     try:
@@ -436,6 +452,7 @@ def _scan_one(gh, record):
         if record.get("reported_owner_mismatch") is not None:
             record["reported_owner_mismatch"] = None
         _refresh_names(record, repo)
+        _count_downloads(gh, record)
     return _scan_record(gh, record, gh.latest_release(record["repo"]), repo=repo)
 
 
@@ -742,8 +759,14 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _entry_fields(addon_id, owner, repo, c):
-    return {"id": addon_id, "version": c["version"], "minVersion": c["min_version"], "author": c["author"], "owner": owner, "repo": repo, "url": c["url"], "sha256": c["sha256"], "size": c["size"], "changelog": c["changelog"], "published": c["published"], "sourceLanguage": c["source_language"], "languages": c["languages"], "name": c["names"], "description": c["descriptions"]}
+def _downloads(record):
+    """The record's download count for the index; 0 when it has none or a value the app could not read."""
+    value = record.get("downloads")
+    return value if _is_int(value) and 0 <= value <= MAX_DOWNLOADS else 0
+
+
+def _entry_fields(addon_id, owner, repo, c, downloads):
+    return {"id": addon_id, "version": c["version"], "minVersion": c["min_version"], "author": c["author"], "owner": owner, "repo": repo, "url": c["url"], "sha256": c["sha256"], "size": c["size"], "changelog": c["changelog"], "published": c["published"], "sourceLanguage": c["source_language"], "languages": c["languages"], "name": c["names"], "description": c["descriptions"], "downloads": downloads}
 
 
 def _entry(record):
@@ -752,10 +775,11 @@ def _entry(record):
     if not isinstance(c, dict):
         return None
     try:
-        e = _entry_fields(record["id"], record["owner_login"], record["repo"], c)
+        e = _entry_fields(record["id"], record["owner_login"], record["repo"], c, _downloads(record))
     except KeyError:
         return None
-    valid = isinstance(e["id"], str) and _ID.fullmatch(e["id"]) and version.is_valid(e["version"]) and _is_int(e["minVersion"]) and 0 <= e["minVersion"] <= MAX_MIN_VERSION and isinstance(e["url"], str) and e["url"].startswith("https://") and isinstance(e["sha256"], str) and _SHA256.fullmatch(e["sha256"]) and _is_int(e["size"]) and 0 < e["size"] <= package.MAX_BYTES
+    # "downloads" is always valid: _downloads already replaced anything else with 0.
+    valid =isinstance(e["id"], str) and _ID.fullmatch(e["id"]) and version.is_valid(e["version"]) and _is_int(e["minVersion"]) and 0 <= e["minVersion"] <= MAX_MIN_VERSION and isinstance(e["url"], str) and e["url"].startswith("https://") and isinstance(e["sha256"], str) and _SHA256.fullmatch(e["sha256"]) and _is_int(e["size"]) and 0 < e["size"] <= package.MAX_BYTES
     return e if valid else None
 
 

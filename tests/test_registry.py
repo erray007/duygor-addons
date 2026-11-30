@@ -363,7 +363,7 @@ def test_remove_by_other_rejected(gh, addons):
     assert not registry.remove(gh, addons, "../demo", ALICE).ok
 
 
-INDEX_KEYS = {"id", "version", "minVersion", "author", "owner", "repo", "url", "sha256", "size", "changelog", "published", "sourceLanguage", "languages", "name", "description"}
+INDEX_KEYS = {"id", "version", "minVersion", "author", "owner", "repo", "url", "sha256", "size", "changelog", "published", "sourceLanguage", "languages", "name", "description", "downloads"}
 
 
 def test_build_index_shape(gh, addons):
@@ -386,7 +386,8 @@ def test_build_index_shape(gh, addons):
     assert z["changelog"] == "What is new" and z["published"] == zeta.published_at
     assert z["sourceLanguage"] == "tr" and z["languages"] == ["en"]
     assert z["name"] == {"tr": "Demo", "en": "Demo EN"} and z["description"] == {"tr": "Does things", "en": "Does things EN"}
-    text = registry.index_json(index)
+    assert z["downloads"] == 0
+    text =registry.index_json(index)
     assert text == registry.index_json(registry.build_index(addons, True)) and text.endswith("\n")
     assert json.loads(text) == index
 
@@ -656,7 +657,13 @@ def test_read_limited_aborts_when_exceeded():
 def test_api_json_mapping():
     obj = {"tag_name": "v1", "draft": False, "prerelease": True, "body": None, "published_at": "2026-11-11T10:00:00Z", "assets": [{"id": 5, "name": "x.dgp", "size": 12, "updated_at": "2026-11-11T09:00:00Z", "browser_download_url": "https://github.com/a/b/releases/download/v1/x.dgp", "download_count": 3}]}
     release = github._release("a/b", obj)
-    assert release == github.Release("a/b", "v1", False, True, "", [github.Asset(5, "x.dgp", 12, "2026-11-11T09:00:00Z", "https://github.com/a/b/releases/download/v1/x.dgp")], "2026-11-11T10:00:00Z")
+    assert release == github.Release("a/b", "v1", False, True, "", [github.Asset(5, "x.dgp", 12, "2026-11-11T09:00:00Z", "https://github.com/a/b/releases/download/v1/x.dgp", 3)], "2026-11-11T10:00:00Z")
+    # A missing or malformed count is 0 and never fails the release.
+    for count in [None, -1, "7", True, 1.5]:
+        obj["assets"][0]["download_count"] = count
+        assert github._release("a/b", obj).assets[0].download_count == 0
+    del obj["assets"][0]["download_count"]
+    assert github._release("a/b", obj).assets[0].download_count == 0
 
 
 def test_real_client_without_network():
@@ -844,3 +851,124 @@ def test_register_rename_check_transient_error(gh, addons):
     outcome = registry.register(gh, addons, gh.url_of(release), ALICE, "alice")
     assert not outcome.ok and "could not be reached" in outcome.message_en and "bound" not in outcome.message_en
     assert record(addons)["repo"] == REPO
+
+
+def test_scan_sums_package_downloads_of_every_release(gh, addons):
+    first, _ = register_demo(gh, addons)
+    assert "downloads" not in record(addons)
+    gh.set_downloads(first, "demo.dgp", 45)
+    upper = gh.publish(REPO, "upper", None, extra=[("Demo.DGP", b"x"), ("demo.zip", b"y")])
+    gh.set_downloads(upper, "Demo.DGP", 3)
+    gh.set_downloads(upper, "demo.zip", 50)
+    second = gh.publish(REPO, "v1.1", package(ver="1.1"), extra=[("notes.txt", b"x")])
+    gh.set_downloads(second, "demo.dgp", 5)
+    gh.set_downloads(second, "notes.txt", 99)
+    beta = gh.publish(REPO, "v1.2-beta", package(ver="1.2"), prerelease=True)
+    gh.set_downloads(beta, "demo.dgp", 2)
+    draft = gh.publish(REPO, "v1.3", package(ver="1.3"), draft=True)
+    gh.set_downloads(draft, "demo.dgp", 1000)
+    registry.scan(gh, addons)
+    r = record(addons)
+    assert r["downloads"] == 45 + 5 + 2 + 3 and r["current"]["version"] == "1.1"
+    assert registry.build_index(addons, True)["addons"][0]["downloads"] == 55
+    # Counts follow GitHub, so a deleted release lowers them.
+    gh.releases[REPO].remove(first)
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 10
+
+
+def test_scan_download_count_error_keeps_previous_value(gh, addons, caplog):
+    first, _ = register_demo(gh, addons)
+    gh.set_downloads(first, "demo.dgp", 7)
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 7
+    gh.set_downloads(first, "demo.dgp", 8)
+    gh.failing_releases.add(REPO)
+    gh.publish(REPO, "v1.1", package(ver="1.1"))
+    outcomes = registry.scan(gh, addons)
+    assert [(o.addon_id, o.ok, o.version) for o in outcomes] == [("demo", True, "1.1")]
+    r = record(addons)
+    assert r["downloads"] == 7 and r["current"]["version"] == "1.1"
+    assert "download count of demo not updated" in caplog.text
+    gh.failing_releases.clear()
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 8
+
+
+def test_scan_counts_only_owned_published_repositories(gh, addons):
+    first, _ = register_demo(gh, addons)
+    gh.set_downloads(first, "demo.dgp", 4)
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 4
+    # A squatter on the registered name: nothing of the record changes, its releases are never read.
+    gh.rename(REPO, "alice2/renamed", "alice2")
+    gh.add_repo(REPO, BOB, "alice")
+    squat = gh.publish(REPO, "v9", package(ver="9.0"))
+    gh.set_downloads(squat, "demo.dgp", 500)
+    gh.listed.clear()
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 4 and gh.listed == []
+    # A repository that is gone keeps the count too.
+    gh.repos.pop(REPO)
+    gh.releases.pop(REPO)
+    gh.repos.pop("alice2/renamed")
+    gh.releases.pop("alice2/renamed")
+    registry.scan(gh, addons)
+    assert record(addons)["downloads"] == 4 and gh.listed == []
+    gh.add_repo("alice/two", ALICE)
+    release = gh.publish("alice/two", "v1", package("two", "1.0"))
+    assert registry.register(gh, addons, gh.url_of(release), ALICE, "alice").ok
+    registry.remove(gh, addons, "two", ALICE)
+    gh.set_downloads(release, "demo.dgp", 9)
+    registry.scan(gh, addons)
+    assert "downloads" not in record(addons, "two") and gh.listed == []
+
+
+def test_build_index_downloads_default_to_zero(gh, addons):
+    register_demo(gh, addons)
+    path = os.path.join(addons, "demo.json")
+    for value, expected in [(None, 0), (12, 12), (0, 0), (-5, 0), ("12", 0), (True, 0), (1.5, 0), (2**63 - 1, 2**63 - 1), (2**63, 0)]:
+        r = record(addons)
+        if value is None:
+            r.pop("downloads", None)
+        else:
+            r["downloads"] = value
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(r, f)
+        entry = registry.build_index(addons, True)["addons"][0]
+        assert entry["downloads"] == expected and type(entry["downloads"]) is int
+
+
+class _Pages:
+    """An opener answering each request with the next page; remembers the requested URLs."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.urls = []
+
+    def open(self, request, timeout=None):
+        self.urls.append(request.full_url)
+        return _Response([json.dumps(self.pages.pop(0)).encode("utf-8")])
+
+
+def _release_obj(n, count, draft=False):
+    return {"tag_name": "v%d" % n, "draft": draft, "assets": [{"id": n, "name": "x.dgp", "size": 1, "download_count": count}]}
+
+
+def test_real_client_list_releases_pages(monkeypatch):
+    client = github.GitHub(token="t", repo="erray007/duygor-addons")
+    client._opener = _Pages([[_release_obj(n, 1) for n in range(100)], [_release_obj(100, 5, draft=True)]])
+    releases = client.list_releases("a/b")
+    assert len(releases) == 101 and releases[100].draft and releases[100].assets[0].download_count == 5
+    assert client._opener.urls == [github.API + "/repos/a/b/releases?per_page=100&page=1", github.API + "/repos/a/b/releases?per_page=100&page=2"]
+    monkeypatch.setattr(github, "MAX_RELEASE_PAGES", 2)
+    client._opener = _Pages([[_release_obj(n, 1) for n in range(100)]] * 3)
+    assert len(client.list_releases("a/b")) == 200 and len(client._opener.urls) == 2
+    client._opener = _Pages([[]])
+    assert client.list_releases("a/b") == []
+    for answer in [{"message": "x"}, [1], [{"assets": "nope"}]]:
+        client._opener = _Pages([answer])
+        with pytest.raises(GitHubError):
+            client.list_releases("a/b")
+    with pytest.raises(ValueError):
+        client.list_releases("a/../b")

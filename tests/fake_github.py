@@ -1,5 +1,7 @@
 """In-memory stand-in for duygor_registry.github.GitHub: no network, records issues."""
 
+from dataclasses import replace
+
 from duygor_registry.github import Asset, DownloadTooLarge, GitHubError, Release, Repo, parse_release_url
 from helpers import make_zip, valid_entries
 
@@ -18,6 +20,9 @@ class FakeGitHub:
         self.closed = []
         self.downloads = []
         self.failing = set()
+        # Repositories whose releases list fails while everything else about them works.
+        self.failing_releases = set()
+        self.listed = []
         self.raising = {}
         self.renames = {}
         self._next_id = 100
@@ -63,9 +68,17 @@ class FakeGitHub:
         for i, a in enumerate(release.assets):
             if a.id == asset_id:
                 self.files[a.url] = data
-                release.assets[i] = Asset(a.id, a.name, len(data), self._tick(), a.url)
+                release.assets[i] = replace(a, size=len(data), updated_at=self._tick())
                 return release.assets[i]
         raise KeyError(asset_id)
+
+    def set_downloads(self, release, name, count):
+        """Sets the download_count GitHub reports for the asset called name."""
+        for i, a in enumerate(release.assets):
+            if a.name == name:
+                release.assets[i] = replace(a, download_count=count)
+                return
+        raise KeyError(name)
 
     def delete_asset(self, release, asset_id):
         release.assets[:] = [a for a in release.assets if a.id != asset_id]
@@ -91,6 +104,15 @@ class FakeGitHub:
             if not release.draft and not release.prerelease:
                 return release
         return None
+
+    def list_releases(self, repo):
+        repo = self._check(repo)
+        if repo in self.failing_releases:
+            raise GitHubError(502, "bad gateway")
+        if repo not in self.repos:
+            raise GitHubError(404, "not found")
+        self.listed.append(repo)
+        return list(reversed(self.releases.get(repo, [])))
 
     def get_repo(self, repo):
         repo = self._check(repo)

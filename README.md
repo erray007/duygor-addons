@@ -15,6 +15,16 @@ rules, so the two must stay identical.
 - `duygor_registry.registry`: `register`, `remove`, `scan`, `build_index`. State is one record per
   add-on in `addons/<id>.json`; an id belongs forever to the numeric GitHub user id and the
   repository that first registered it.
+- Download counts: GitHub counts downloads per release asset, so each new version starts from 0.
+  The scan therefore stores in the record's `downloads` the sum of `download_count` over the
+  `.dgp` assets of every non-draft release of the repository (prereleases included, releases
+  list read 100 per page, at most `github.MAX_RELEASE_PAGES` pages). Only a published, not
+  removed record whose repository still belongs to its registered owner is counted; when the
+  count fails the previous value stays and the scan goes on. The number follows GitHub, so it
+  drops when a release is deleted. Each index.json entry carries it as `downloads` (an integer,
+  0 when the record has none); the app reads it with `optLong`, so older apps ignore it. A
+  changed count is a registry change, so the hourly Scan now commits and deploys whenever any
+  add-on was downloaded since the previous run.
 - `duygor_registry.cli`: what the workflows run:
   - `register --issue-json <path>` / `remove --issue-json <path>`: the file holds
     `{"issue_number", "author_id", "author_login", "body"}`; prints
